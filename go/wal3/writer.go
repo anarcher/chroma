@@ -8,10 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/compress/snappy"
 	"github.com/thanos-io/objstore"
-	"github.com/xitongsys/parquet-go-source/buffer"
-	"github.com/xitongsys/parquet-go/parquet"
-	"github.com/xitongsys/parquet-go/writer"
 )
 
 // MarkDirty is called after each write to notify external systems.
@@ -206,9 +205,9 @@ func (lw *LogWriter) AppendMany(ctx context.Context, messages [][]byte) (LogPosi
 
 // ParquetRecord represents a record in a parquet file.
 type ParquetRecord struct {
-	Offset      uint64 `parquet:"name=offset, type=UINT_64"`
-	TimestampUs uint64 `parquet:"name=timestamp_us, type=UINT_64"`
-	Body        []byte `parquet:"name=body, type=BYTE_ARRAY"`
+	Offset      uint64 `parquet:"offset"`
+	TimestampUs uint64 `parquet:"timestamp_us"`
+	Body        []byte `parquet:"body"`
 }
 
 func (lw *LogWriter) uploadParquet(ctx context.Context, seqNo FragmentSeqNo, logPosition LogPosition, messages [][]byte) (string, Setsum, int, error) {
@@ -236,26 +235,21 @@ func (lw *LogWriter) uploadParquet(ctx context.Context, seqNo FragmentSeqNo, log
 
 	// Write to parquet using buffer
 	buf := new(bytes.Buffer)
-	fw := buffer.NewBufferFileFromBytes(buf.Bytes())
 
-	pw, err := writer.NewParquetWriter(fw, new(ParquetRecord), 4)
+	pw := parquet.NewGenericWriter[ParquetRecord](buf,
+		parquet.Compression(&snappy.Codec{}),
+	)
+
+	_, err := pw.Write(records)
 	if err != nil {
-		return "", Setsum{}, 0, fmt.Errorf("failed to create parquet writer: %w", err)
+		return "", Setsum{}, 0, fmt.Errorf("failed to write parquet records: %w", err)
 	}
 
-	pw.CompressionType = parquet.CompressionCodec_SNAPPY
-
-	for _, record := range records {
-		if err := pw.Write(record); err != nil {
-			return "", Setsum{}, 0, fmt.Errorf("failed to write parquet record: %w", err)
-		}
-	}
-
-	if err := pw.WriteStop(); err != nil {
+	if err := pw.Close(); err != nil {
 		return "", Setsum{}, 0, fmt.Errorf("failed to close parquet writer: %w", err)
 	}
 
-	data := fw.Bytes()
+	data := buf.Bytes()
 
 	// Upload to object storage
 	unprefixedPath := UnprefixedFragmentPath(seqNo)

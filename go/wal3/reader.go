@@ -1,13 +1,13 @@
 package wal3
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/thanos-io/objstore"
-	"github.com/xitongsys/parquet-go-source/buffer"
-	"github.com/xitongsys/parquet-go/reader"
 )
 
 // Limits controls how much data to read.
@@ -235,33 +235,31 @@ func (lr *LogReader) ReadFragment(ctx context.Context, seqNo FragmentSeqNo) ([]R
 		return nil, err
 	}
 
-	// Parse parquet
-	fw := buffer.NewBufferFileFromBytes(data)
-	pr, err := reader.NewParquetReader(fw, new(ParquetRecord), 4)
+	// Parse parquet using parquet-go
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, &CorruptFragmentError{Message: err.Error()}
 	}
-	defer pr.ReadStop()
 
-	numRows := int(pr.GetNumRows())
+	pr := parquet.NewGenericReader[ParquetRecord](file)
+	defer pr.Close()
+
+	numRows := pr.NumRows()
 	records := make([]Record, 0, numRows)
 
-	for i := 0; i < numRows; i++ {
-		parquetRecords := make([]ParquetRecord, 1)
-		if err := pr.Read(&parquetRecords); err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, &CorruptFragmentError{Message: err.Error()}
-		}
+	parquetRecords := make([]ParquetRecord, numRows)
+	n, err := pr.Read(parquetRecords)
+	if err != nil && err != io.EOF {
+		return nil, &CorruptFragmentError{Message: err.Error()}
+	}
 
-		for _, rec := range parquetRecords {
-			records = append(records, Record{
-				Offset:      rec.Offset,
-				TimestampUs: rec.TimestampUs,
-				Body:        rec.Body,
-			})
-		}
+	for i := 0; i < n; i++ {
+		rec := parquetRecords[i]
+		records = append(records, Record{
+			Offset:      rec.Offset,
+			TimestampUs: rec.TimestampUs,
+			Body:        rec.Body,
+		})
 	}
 
 	return records, nil
